@@ -102,7 +102,7 @@ static void rtcStore(time_t t) {
     }
     uint8_t regs[Ds3231::TIME_REGS];
     if (!Ds3231::encode(t, regs)) {
-        log_warn("time: epoch " << static_cast<long long>(t) << " outside the DS3231 range (2000-2099), RTC not updated");
+        log_warn("time: epoch " << static_cast<uint64_t>(t) << " outside the DS3231 range (2000-2099), RTC not updated");
         return;
     }
     if (!rtcWrite(Ds3231::REG_SECONDS, regs, sizeof(regs))) {
@@ -223,7 +223,7 @@ private:
         }
         struct timeval tv = { t, 0 };
         settimeofday(&tv, NULL);
-        log_info("time: clock restored from DS3231 (UTC epoch " << static_cast<long long>(t) << ")");
+        log_info("time: clock restored from DS3231 (UTC epoch " << static_cast<uint64_t>(t) << ")");
     }
 
     static Error showRtc(const char* value, AuthenticationLevel auth_level, Channel& out) {
