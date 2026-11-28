@@ -1,4 +1,5 @@
 # dune-weaver-firmware
+# Adds support for RTC module for local Table
 
 Firmware that turns a **single MKS-DLC32 (ESP32) board** into the whole brain of a
 [Dune Weaver](https://github.com/tuanchris/dune-weaver) kinetic sand table — no
