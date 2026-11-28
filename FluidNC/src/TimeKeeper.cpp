@@ -10,10 +10,20 @@
       ntp: true              # sync over SNTP once WiFi (STA) is up
       server: pool.ntp.org
       tz: UTC0               # POSIX TZ string, e.g. ICT-7 or CET-1CEST,M3.5.0,M10.5.0/3
+      rtc_i2c: 0             # optional DS3231 battery-backed RTC on i2c0 (-1 = none, default)
 
   Commands:
     $Time/Show               # current local time and sync state
     $Time/Set=<unix epoch>   # set the clock manually (AP mode / testing)
+    $Time/RTC                # DS3231 status: time, oscillator-stopped flag (needs rtc_i2c)
+
+  DS3231 (optional): with `rtc_i2c` set, the clock is restored from the chip at
+  boot (if it holds a plausible time and its oscillator-stopped flag is clear)
+  and written back whenever the clock is set (NTP, $Time/Set, /sand_time).  The
+  chip always holds UTC; the timezone is applied separately.  This is what lets a
+  standalone (AP-mode, no NTP) table keep quiet hours across a power cycle.
+  Requires an `i2c0:` section (sda_pin / scl_pin); on the DLC32 V2.1 the SDA/SCL
+  pads are gpio.0 / gpio.4.
 
   SNTP keeps retrying in the background, so starting it before the
   network is up is fine.  Consumers check validity with
@@ -26,6 +36,8 @@
 #include "Module.h"
 #include "Settings.h"
 #include "Machine/MachineConfig.h"
+#include "Machine/I2CBus.h"
+#include "Ds3231.h"
 #include "Types.h"  // state_is, State
 
 #include <esp_sntp.h>
@@ -53,6 +65,56 @@ static std::string    s_config_tz  = "UTC0";
 // the flag, reader copies it out before clearing.
 static char              s_pending_tz[65] = "";
 static std::atomic<bool> s_tz_pending { false };
+
+// ---- Optional DS3231 RTC (see header comment) ----
+// Non-null once `time: rtc_i2c:` names a configured i2c bus.  Kept non-null even if
+// the chip did not answer at boot, so a later clock set can still try to write it.
+static Machine::I2CBus* s_rtc = nullptr;
+
+static bool rtcRead(uint8_t reg, uint8_t* buf, size_t n) {
+    if (!s_rtc) {
+        return false;
+    }
+    // Set the register pointer, then read.  The DS3231 keeps the pointer across
+    // the STOP between the two transactions.
+    if (s_rtc->write(Ds3231::I2C_ADDRESS, &reg, 1) != 1) {
+        return false;
+    }
+    return s_rtc->read(Ds3231::I2C_ADDRESS, buf, n) == static_cast<int>(n);
+}
+
+static bool rtcWrite(uint8_t reg, const uint8_t* buf, size_t n) {
+    if (!s_rtc || n > Ds3231::TIME_REGS) {
+        return false;
+    }
+    uint8_t out[1 + Ds3231::TIME_REGS];
+    out[0] = reg;
+    memcpy(out + 1, buf, n);
+    return s_rtc->write(Ds3231::I2C_ADDRESS, out, n + 1) == static_cast<int>(n + 1);
+}
+
+// Write a UTC epoch to the chip and clear its oscillator-stopped flag (the time is
+// valid again).  No-op when no RTC is configured.  Safe from any task: the IDF I2C
+// driver serializes bus access.
+static void rtcStore(time_t t) {
+    if (!s_rtc) {
+        return;
+    }
+    uint8_t regs[Ds3231::TIME_REGS];
+    if (!Ds3231::encode(t, regs)) {
+        log_warn("time: epoch " << static_cast<long long>(t) << " outside the DS3231 range (2000-2099), RTC not updated");
+        return;
+    }
+    if (!rtcWrite(Ds3231::REG_SECONDS, regs, sizeof(regs))) {
+        log_warn("time: DS3231 write failed (check wiring)");
+        return;
+    }
+    uint8_t status;
+    if (rtcRead(Ds3231::REG_STATUS, &status, 1) && Ds3231::oscillatorStopped(status)) {
+        uint8_t cleared = status & static_cast<uint8_t>(~Ds3231::STATUS_OSF);
+        rtcWrite(Ds3231::REG_STATUS, &cleared, 1);
+    }
+}
 
 static void applyTz() {
     const char* tz;
@@ -93,6 +155,7 @@ public:
             sntp_set_time_sync_notification_cb(synced);
             sntp_init();
         }
+        rtcInit();
         log_info("time: tz " << getenv("TZ") << (_ntp ? " ntp " : " no ntp") << (_ntp ? _server : ""));
 
         if (!_commands_made) {
@@ -100,6 +163,7 @@ public:
             new UserCommand(NULL, "Time/Show", showTime, nullptr, WG, false);
             new UserCommand(NULL, "Time/Set", setTime, nullptr, WG, false);
             new UserCommand(NULL, "Time/Zone", setZone, nullptr, WG, false);
+            new UserCommand(NULL, "Time/RTC", showRtc, nullptr, WG, false);
         }
     }
 
@@ -115,10 +179,76 @@ public:
         handler.item("ntp", _ntp);
         handler.item("server", _server);
         handler.item("tz", _tz);
+        handler.item("rtc_i2c", _rtc_i2c, -1, MAX_N_I2C - 1);
     }
 
 private:
-    static void synced(struct timeval* tv) { log_info("time: synced via NTP"); }
+    static void synced(struct timeval* tv) {
+        log_info("time: synced via NTP");
+        rtcStore(tv ? tv->tv_sec : time(nullptr));
+    }
+
+    // Restore the system clock from the DS3231 at boot (only if nothing has set it
+    // yet) and report what was found.  Runs from init(); Main initializes the i2c
+    // buses before the modules.
+    void rtcInit() {
+        s_rtc = nullptr;
+        if (_rtc_i2c < 0) {
+            return;
+        }
+        if (!config->_i2c[_rtc_i2c]) {
+            log_error("time: rtc_i2c " << _rtc_i2c << " but no i2c" << _rtc_i2c << ": section is configured");
+            return;
+        }
+        s_rtc = config->_i2c[_rtc_i2c];
+
+        uint8_t status;
+        if (!rtcRead(Ds3231::REG_STATUS, &status, 1)) {
+            log_error("time: DS3231 not answering at 0x68 on i2c" << _rtc_i2c << " (check wiring, power and pull-ups)");
+            return;
+        }
+        if (Ds3231::oscillatorStopped(status)) {
+            log_warn("time: DS3231 oscillator-stopped flag set (new or dead battery); its time is ignored until the clock is set");
+            return;
+        }
+        uint8_t regs[Ds3231::TIME_REGS];
+        time_t  t = 0;
+        if (!rtcRead(Ds3231::REG_SECONDS, regs, sizeof(regs)) || !Ds3231::decode(regs, t) || t < Ds3231::MIN_EPOCH) {
+            log_warn("time: DS3231 holds no valid time; set the clock ($Time/Set or the app) to initialize it");
+            return;
+        }
+        if (Clock::isSet()) {
+            log_info("time: DS3231 present, system clock already set");
+            return;
+        }
+        struct timeval tv = { t, 0 };
+        settimeofday(&tv, NULL);
+        log_info("time: clock restored from DS3231 (UTC epoch " << static_cast<long long>(t) << ")");
+    }
+
+    static Error showRtc(const char* value, AuthenticationLevel auth_level, Channel& out) {
+        if (!s_rtc) {
+            log_error_to(out, "No DS3231 configured (set time: rtc_i2c: 0 and an i2c0: section)");
+            return Error::InvalidStatement;
+        }
+        uint8_t status;
+        if (!rtcRead(Ds3231::REG_STATUS, &status, 1)) {
+            log_error_to(out, "DS3231 not answering at 0x68 (check wiring, power and pull-ups)");
+            return Error::FsFailedOpenFile;
+        }
+        uint8_t regs[Ds3231::TIME_REGS];
+        time_t  t = 0;
+        if (!rtcRead(Ds3231::REG_SECONDS, regs, sizeof(regs)) || !Ds3231::decode(regs, t)) {
+            log_error_to(out, "DS3231 time registers are invalid; set the clock to initialize it");
+            return Error::InvalidValue;
+        }
+        struct tm ut;
+        gmtime_r(&t, &ut);
+        char buf[32];
+        strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &ut);
+        log_info_to(out, "DS3231 UTC: " << buf << (Ds3231::oscillatorStopped(status) ? " (oscillator stopped - NOT trustworthy)" : " (ok)"));
+        return Error::Ok;
+    }
 
     static Error showTime(const char* value, AuthenticationLevel auth_level, Channel& out) {
         time_t    t = time(nullptr);
@@ -142,6 +272,7 @@ private:
         }
         struct timeval tv = { t, 0 };
         settimeofday(&tv, NULL);
+        rtcStore(t);
         return showTime(NULL, auth_level, out);
     }
 
@@ -156,6 +287,7 @@ private:
     bool        _ntp    = true;
     std::string _server = "pool.ntp.org";
     std::string _tz     = "UTC0";
+    int32_t     _rtc_i2c = -1;  // i2c bus number carrying a DS3231, -1 = none
 
     bool _commands_made = false;
 };
@@ -183,6 +315,7 @@ namespace Clock {
         }
         struct timeval tv = { t, 0 };
         settimeofday(&tv, NULL);
+        rtcStore(t);
         return true;
     }
 

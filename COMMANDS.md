@@ -455,6 +455,41 @@ curl "$B/sand_time?tz=ICT-7"                       # set + persist POSIX timezon
 #   config.yaml `time:` section sets ntp/server/tz; $Time/Show, $Time/Set=<epoch>, $Time/Zone=<POSIX> also work.
 ```
 
+### Optional DS3231 battery-backed RTC (standalone / no-WiFi tables)
+
+Without NTP the clock is lost at every power-off and quiet hours stay inert until an app
+syncs it. A DS3231 module keeps it across power cycles. `config.yaml`
+(MKS DLC32 V2.1: the board's SDA/SCL pads are `gpio.0` / `gpio.4`; the LED strip on
+`gpio.18` does not conflict):
+
+```yaml
+i2c0:
+  sda_pin: gpio.0
+  scl_pin: gpio.4
+
+time:
+  ntp: false
+  tz: EST5EDT,M3.2.0,M11.1.0
+  rtc_i2c: 0          # i2c bus number carrying the DS3231; -1 (default) = none
+```
+
+```bash
+curl "$B/command?plain=\$Time/RTC"                # DS3231 UTC time + oscillator-stopped state (output goes to serial/WS)
+curl "$B/sand_time?epoch=$(date +%s)"              # set once; written through to the DS3231
+```
+
+- Boot: if the system clock is unset and the chip holds a plausible time (>= 2023) with its
+  oscillator-stopped flag clear, the clock is restored from it (`time: clock restored from
+  DS3231` in the boot log). A flat/new battery sets that flag: the log says so and the chip's
+  time is ignored until the clock is set.
+- Every clock set (`$Time/Set`, `/sand_time?epoch=`, NTP sync) is written back to the chip,
+  which also clears the oscillator-stopped flag.
+- The chip stores **UTC**; the timezone (`time: tz` / `$Time/Zone`) is applied separately, so
+  DST and tz changes never need an RTC rewrite.
+- GPIO 0 is the ESP32 boot-strap pin. The DS3231 module's SDA pull-up keeps it high at reset,
+  which is what the strap wants; if a table ever refuses to boot with the module attached,
+  unplug SDA and retry.
+
 ---
 
 ## Files

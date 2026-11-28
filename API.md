@@ -195,6 +195,14 @@ Runtime/over-HTTP:
 `$Time/Show` (current local time + sync state) · `$Time/Set=<unix epoch>` (set the
 clock manually) · `$Time/Zone=<POSIX>` (override + persist the tz, empty = use config).
 Prefer the JSON `GET /sand_time` for apps (read + `?epoch=` / `?tz=` to sync).
+
+**Optional DS3231 RTC** (`time: rtc_i2c: <bus>` plus an `i2c<bus>:` section): the clock is
+restored from the chip at boot when nothing else has set it, and every clock set (NTP,
+`$Time/Set`, `/sand_time?epoch=`) is written back to it. The chip holds UTC. A set
+oscillator-stopped flag (new/dead battery) makes the firmware ignore the chip's time until
+the clock is set. `$Time/RTC` prints the chip's UTC time and flag state (no value; output
+goes to the command's channel, like `$Time/Show`). Appears in no JSON: `time.synced` simply
+reads true after a restore.
 | Command | Notes |
 |---------|-------|
 | `$RI=<ms>` | set this channel's auto-report interval (min 50 ms). Streams standard `<state\|MPos:…\|…>` frames |
