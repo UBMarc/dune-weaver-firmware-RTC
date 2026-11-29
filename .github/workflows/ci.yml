@@ -15,6 +15,7 @@ on:
   push:
     branches: ["**"]
   pull_request:
+  workflow_dispatch:  # manual "Run workflow" button on the Actions tab
 
 jobs:
   tests:
@@ -60,14 +61,21 @@ jobs:
         run: pio run -e sandtable
       - name: Build sandtable firmware (ESP32-S3 / MKS DLC32 MAX)
         run: pio run -e sandtable_s3
-      - name: Upload firmware artifacts
+      - name: Upload ESP32 firmware (MKS DLC32 V2.1)
         uses: actions/upload-artifact@v4
         with:
-          name: sandtable-firmware
+          name: firmware-esp32-dlc32-v2.1
+          if-no-files-found: error
           path: |
             .pio/build/sandtable/firmware.bin
             .pio/build/sandtable/partitions.bin
             .pio/build/sandtable/bootloader.bin
+      - name: Upload ESP32-S3 firmware (MKS DLC32 MAX)
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-esp32s3-dlc32-max
+          if-no-files-found: error
+          path: |
             .pio/build/sandtable_s3/firmware.bin
             .pio/build/sandtable_s3/partitions.bin
             .pio/build/sandtable_s3/bootloader.bin
