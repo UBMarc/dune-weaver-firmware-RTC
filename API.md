@@ -1,7 +1,7 @@
 # Dune Weaver / FluidNC sand-table API
 
 The controller (MKS-DLC32 / ESP32, FluidNC `sandtable` build) is a **headless controller**: it exposes
-this WiFi API and holds no rich UI. Clients (the native app, scripts) drive it over HTTP + WebSocket.
+this WiFi API and holds no rich UI. Clients (the native app, scripts) drive it over stateless HTTP.
 This document is the stable contract — treat command names and the `$Sand/Status` schema as the interface.
 
 > Source of truth: `FluidNC/src/SandApi.cpp`, `SandStatus.cpp`, `Playlist.cpp`, `FileCommands.cpp`,
@@ -11,16 +11,19 @@ This document is the stable contract — treat command names and the `$Sand/Stat
 
 | Transport | Port | Use | Execution context |
 |-----------|------|-----|-------------------|
-| **WebSocket (webui-v3)** | HTTP+2 (default **82**) | **Primary** — commands + live status stream | queued to **main loop** ✅ |
-| HTTP `/command` | HTTP (default **80**) | Fire-and-forget cmds + `$/` reads (output of `$Sand/*` goes to WS, not the HTTP body) | runs **inline in the polling_loop task** ⚠️ |
+| HTTP `/sand_*` routes | HTTP (default **80**) | **Primary** — status/listing reads + the motion actions | action routes only *signal* the **main loop** ✅ |
+| HTTP `/command` | 80 | Fire-and-forget cmds + `$/` reads | runs **inline in the polling_loop task** ⚠️ |
 | HTTP file routes | 80 | Upload, fetch `.thr`/files | — |
-| Telnet | 23 | Raw line channel (scripting) — **off by default**, enable with `$Telnet/Enable=ON` | main loop |
+| USB serial | — | Recovery console (never password-gated) | main loop |
 
-⚠️ **Prefer WebSocket for anything that starts motion.** Commands sent over `/command?plain=` execute
-synchronously inside `Web_Server::poll()` (the polling_loop task); a blocking motion command there fights
-the main loop's segment prep (this caused the homing-crawl bug — see `web-motion-main-loop` note). The
-same command over the WebSocket is queued to `protocol_main_loop` and runs cleanly. The `/sand_home`,
-`/sand_stop`, `/sand_feed` HTTP routes exist as safe one-shot fallbacks (they only *signal* the main loop).
+HTTP is the only network transport: the build has no WebSocket server, no telnet (port 23)
+and no ArduinoOTA/espota (port 3232). Firmware updates go through `POST /updatefw`.
+
+⚠️ **Start blocking motion through the dedicated routes, not `/command`.** Commands sent over
+`/command?plain=` execute synchronously inside `Web_Server::poll()` (the polling_loop task); a blocking
+motion command there (`$H`, a jog) fights the main loop's segment prep (this caused the homing-crawl
+bug). The `/sand_home`, `/sand_goto`, `/sand_stop`, `/sand_feed` routes only *signal* the main loop and
+are safe. Job starts (`$Sand/Run`, `$SD/Run`, `$Playlist/Run`) are fire-and-forget and fine over `/command`.
 
 ## Discovery (mDNS)
 
@@ -32,7 +35,6 @@ Advertised when connected in STA mode (`WebUI/Mdns.cpp`):
   - `api=sandtable/1`
   - `mac=<aa:bb:cc:dd:ee:ff>` — lowercase STA MAC, the table's **stable hardware identity**
     (same value as `/sand_status` `mac`)
-- Also advertises `_telnet._tcp` on port 23.
 
 **Discovery can pause, so never make it the only way a client finds a table.** The
 responder answers at most ~10 queries/sec (an ESP-IDF limit, see CLAUDE.md), and above
@@ -48,12 +50,6 @@ discovery to occasional browses, not a tight poll.
 App flow: browse `_http._tcp`, keep services whose TXT has `model=dune-weaver`, key saved tables by the
 `mac` TXT value (dedupes a discovered table against one saved by IP; survives DHCP changes and hostname
 edits). Manual-IP entry is the fallback — read `mac` from `/sand_status` there.
-
-### WebSocket handshake (webui-v3)
-
-- Protocol name: `webui-v3`. **Single client** — a new connection drops the previous one.
-- On connect the server sends `CURRENT_ID:<n>` and `ACTIVE_ID:<n>`; it sends periodic `PING:` frames.
-- Send commands as text frames (e.g. `$Sand/Status\n`). Responses + status come back as frames.
 
 ## Commands
 
@@ -71,15 +67,10 @@ board, 2026-06):
   defaulted OFF**, so `/command` and `/sd/...` file serving work **while a pattern is playing** (the
   block-during-motion gate is a CNC-safety default that doesn't apply to a slow sand table); the `/sand_*`
   routes bypass the gate regardless.
-- **WebSocket (port 82, `webui-v3`)** is the channel for **commands + their responses + live status**.
-  Hold **one persistent connection** (it is single-client — a new connect drops/rejects the old one).
-  Send commands as text frames terminated with `\n`; responses and `<…>` status frames come back on the
-  same socket. Verified: `$RI=200` → `[MSG:INFO: websocket auto report interval set to 200 ms]` + `ok`.
 
 → **App rule of thumb (multi-client):** *read* via the `/sand_*` JSON routes (status / patterns / playlists
 / settings), *act* via `/command` + the `/sand_*` action routes, *fetch files* via `/sd/...`. All of that
-is stateless and multi-client — any number of app instances at once, including during playback. Reserve
-the WebSocket for a *single* "active controller" that wants smooth high-rate live animation (single-client).
+is stateless and multi-client — any number of app instances at once, including during playback.
 
 > Coordination note: the table is one machine and commands are **last-writer-wins** (a second `$SD/Run`
 > preempts the first — they are not queued). Multi-user works mechanically; any "who's driving" UX is the
@@ -98,17 +89,17 @@ the WebSocket for a *single* "active controller" that wants smooth high-rate liv
 | Endpoint | Returns |
 |----------|---------|
 | `GET /sand_status` | status object (schema below) |
-| `GET /sand_patterns` | JSON array of pattern paths (`.thr`, and plain G-code `.gcode`/`.gc`/`.nc`). **If `/patterns/index.json` (a prebuilt manifest) exists, it is served verbatim** — a fast single-file read of the full recursive catalog (paths relative to `/patterns`, e.g. `custom_patterns/x.thr`; run via `$Sand/Run=/patterns/<path>`). Generate it on the host and upload to the card whenever patterns change (see COMMANDS.md); since v0.2.3 an uploaded pattern adds itself to it (see Upload). **Without a manifest** it falls back to a non-recursive top-level listing (subfolders omitted — enumerating the ~1000-file nested library on the slow SD froze the single-threaded server). Chunked/streamed. **Conditional GET**: when a manifest is present the response carries an `ETag` (a content hash) and `Cache-Control: no-cache`; send it back as `If-None-Match: <etag>` and an unchanged catalog answers **`304 Not Modified`** with no body instead of re-streaming the whole manifest. Clients that re-read the catalog on every launch/table-switch should cache the ETag and revalidate — the repeated full downloads, colliding with an app's launch connection burst, are what pushed the heap-tight board into low-memory shedding. The ETag changes whenever the manifest is re-uploaded; the live-listing fallback has no ETag (always `200`). **Ranged GET**: when the manifest is served the response carries `Accept-Ranges: bytes` and honors a single `Range:` header (`a-b`, `a-`, `-n`) with **`206`** + `Content-Range`, so a client can pull a large catalog in bounded windows instead of one multi-second transfer that leaves the single-threaded server deaf while pollers stack behind it (the live-listing fallback is not seekable — no Range). **Load-shedding**: a *revalidation* (a conditional GET carrying `If-None-Match`) is exempt from the low-heap `503` guard so the library stays usable on a stressed board; a *cold* full GET is sheddable (`503 busy: low memory`) — retry with backoff or ranged pulls |
+| `GET /sand_patterns` | JSON array of pattern paths (`.thr`, and plain G-code `.gcode`/`.gc`/`.nc`). **If `/patterns/index.json` (a prebuilt manifest) exists, it is served verbatim** — a fast single-file read of the full recursive catalog (paths relative to `/patterns`, e.g. `custom_patterns/x.thr`; run via `$Sand/Run=/patterns/<path>`). Generate it on the host and upload to the card whenever patterns change (see COMMANDS.md); since v0.2.3 an uploaded pattern adds itself to it (see Upload). **Without a manifest** it falls back to a non-recursive top-level listing (subfolders omitted — enumerating the ~1000-file nested library on the slow SD froze the single-threaded server). Chunked/streamed. **Conditional GET**: when a manifest is present the response carries an `ETag` (a content hash) and `Cache-Control: no-cache`; send it back as `If-None-Match: <etag>` and an unchanged catalog answers **`304 Not Modified`** with no body instead of re-streaming the whole manifest. Clients that re-read the catalog on every launch/table-switch should cache the ETag and revalidate — the repeated full downloads, colliding with an app's launch connection burst, are what pushed the heap-tight board into low-memory shedding. The ETag changes whenever the manifest is re-uploaded; the live-listing fallback has no ETag (always `200`). **Ranged GET**: when the manifest is served the response carries `Accept-Ranges: bytes` and honors a single `Range:` header (`a-b`, `a-`, `-n`) with **`206`** + `Content-Range`, so a client can pull a large catalog in bounded windows instead of one multi-second transfer that leaves the single-threaded server deaf while pollers stack behind it (the live-listing fallback is not seekable — no Range). **Load-shedding**: a *revalidation* (a conditional GET carrying `If-None-Match`) is exempt from the low-heap `503` guard so the library stays usable on a stressed board; a *cold* full GET is sheddable (`503 busy: low memory`) — retry with backoff or ranged pulls. |
 | `GET /sand_playlists` | JSON array of `.txt` files in the top level of `/playlists` (non-recursive) |
 | `GET /sand_settings` | JSON object of app settings (speed, homing mode, LED, playlist, quiet hours), values as strings. Also `"LED/Palettes"`: read-only palette count (not a setting); absent on firmware before WLED's palettes |
 | `GET /sand_time` | wall clock `{epoch, synced, local, tz}`. `?epoch=<unix>` sets the clock (app auto-sync / AP mode); `?tz=<POSIX>` sets + persists the timezone. Safe mid-run: the zone applies immediately and the (idle-gated) NVS write is deferred to the return to idle. Also surfaced in `/sand_status` under `time` |
 | `GET /sand_bootlog` | plain-text boot log (the `$SS` startup log). Stored in RTC RAM: after a **panic** reset it still holds the *previous* boot's log (first line says so), making it the on-device crash breadcrumb. Cleared by a power cycle |
-| `GET /sand_log` | plain-text rolling session log — the last ~8 KB of runtime log lines, each prefixed with `[+<uptime seconds>]`. This is where playlist end reasons ("playlist: … canceled by alarm"), SD errors, and alarms land on a headless table. RAM-only: lost on reboot (use `/sand_bootlog` + `last_reset` for crashes) |
-| `GET /sand_coredump` | JSON crash report from the coredump flash partition, written on any panic **including a task-WDT hang** (the firmware panics deliberately after ~120 s of a wedged core task, so hangs self-reboot and self-document). `{present, task, pc, backtrace:[…], bt_corrupted, elf_sha256}` — decode with `xtensa-esp32-elf-addr2line -pfiaC -e firmware.elf <addrs>` against the matching build. `?erase=1` clears it. Persists across reboots until erased/overwritten |
+| `GET /sand_log` | plain-text rolling session log — the last ~8 KB of runtime log lines, each prefixed with `[+<uptime seconds>]`, then **`@<unix epoch>`** once the clock is set (NTP or `/sand_time?epoch=`), e.g. `[+123] @1764430200 [MSG:INFO: …]`. The epoch comes second so clients that parse `[+N]` keep working; lines logged before the clock is set have no `@` field. Streamed straight from the ring, so lines logged while it is being sent are left for the next read. This is where playlist end reasons ("playlist: … canceled by alarm"), SD errors, and alarms land on a headless table. The ring is kept in no-init RAM, so a warm reset (panic, watchdog, brownout, `$Bye`, OTA) keeps the previous session's lines, and they come back in the normal response: above a `=== reboot (<reason>), previous session above ===` line, each **prefixed `prev `** (`prev [+123] …`). The prefix keeps clients that merge by `[+uptime]` correct without changes: they don't parse those lines as uptimes, so reboot detection and timestamps behave as on older firmware (the app files them untimed after its restart marker; the Pi host skips them). A power cycle clears the ring; `/crash-N.log` survives it. After a **crash** reset (`last_reset` panic/int_wdt/task_wdt/wdt/brownout) the boot also saves the pre-reboot lines to littlefs as **`GET /crash-0.log`** (first line: reset reason + firmware), shifting older ones to `/crash-1.log` and `/crash-2.log`; these survive power cycles. A crash loop saves only its first three boots (a streak ends after 10 healthy minutes), so the first, most telling log stays as `crash-2.log`. 404 = no crash saved. Delete with `/files?action=delete&filename=crash-0.log&path=/`. **`$Log/SD=ON`** (default OFF; writable while paused) also appends the log to the SD card as `/sd/logs/dw.log`: only while the table is Idle with no job, at most once a minute, rotating at 256 KB to `dw.1.log`. Lines logged while a job runs reach the card at the next idle; if a long job logged more than the 8 KB ring holds, the file shows `=== log gap ... ===` there. It keeps a table's history across power cycles; the cost is that a power cut during an append can damage the card's FAT, hence off by default. Listed in `/sand_settings` as `Log/SD` |
+| `GET /sand_coredump` | (Through v0.2.9 this always answered `present:false`: an upstream stub no-op'd the dump. Real since v0.2.10.) JSON crash report from the coredump flash partition, written on any panic **including a task-WDT hang** (the firmware panics deliberately after ~120 s of a wedged core task, so hangs self-reboot and self-document). `{present, task, pc, backtrace:[…], bt_corrupted, elf_sha256}` — decode with `xtensa-esp32-elf-addr2line -pfiaC -e firmware.elf <addrs>` against the matching build. `?erase=1` clears it. Persists across reboots until erased/overwritten |
 
 These are read-only, fast, and skip the block-during-motion gate, so clients keep reading while a pattern
-runs. The `$Sand/Status` / `$Sand/Patterns` / `$Sand/Playlists` **commands** return the same data but only
-reliably over the (single-client) WebSocket. Pattern/playlist **contents** are fetched as files:
+runs. The `$Sand/Status` / `$Sand/Patterns` / `$Sand/Playlists` **commands** return the same data, but
+their text output over `/command` is racy, so use the routes. Pattern/playlist **contents** are fetched as files:
 `GET /sd/patterns/<name>.thr`, `GET /sd/playlists/<name>.txt`.
 
 ### Playback (asynchronous — poll `$Sand/Status` for progress)
@@ -125,7 +116,7 @@ reliably over the (single-client) WebSocket. Pattern/playlist **contents** are f
 | `$Sand/Home` / `GET /sand_home` | home honoring `$Sand/HomingMode`; runs in the main loop (safe over HTTP). **sensor** = limit-switch `$H`; **crash** = drive ρ (Y) blindly into the center stop then zero θ/ρ. On a cartesian (CoreXY) table this is always a plain `$H` — crash mode and `$Sand/ThetaOffset` are polar concepts and are ignored there |
 | `$Sand/HomingMode=sensor\|crash` | persisted homing mode (NVS; default `sensor`). Honored by `/sand_home`, `$Sand/Home`, and the boot startup line (set `startup_line0: $Sand/Home`). Also returned by `GET /sand_settings` |
 | `$Sand/ThetaOffset=<deg>` | theta zero offset in degrees (UI "Sensor Offset"; NVS; -360..360; default 0). At home time (**both** modes) pattern θ=0 is placed this many degrees from the home reference (limit switch in sensor mode, crash position in crash mode). Idle-gated; takes effect on the next home. Honored on boot only via `startup_line0: $Sand/Home`. Returned by `GET /sand_settings` |
-| `$H` | force a sensor home (sets θ=0, normalizes; **send over WebSocket**) |
+| `$H` | force a sensor home (sets θ=0, normalizes). Over the network use **`/sand_home`**: `$H` via `/command` blocks the web task |
 | `!` / `~` | realtime feed-hold (pause) / cycle-start (resume) |
 | `0x18` (Ctrl-X) | realtime soft reset (loses position) |
 
@@ -410,11 +401,16 @@ allocation or an SD remount:
   boot-lifetime minimum and `M` was sampled live at print time — two different instants, which
   produced impossible readings like `2452 bytes, largest 65524`, and only the single deepest
   dip of the whole boot was ever reported.)*
-- **largest block < 10 KB** — non-exempt routes get **503** `busy: low memory` before the
+- **largest block < 12 KB** — non-exempt routes get **503** `busy: low memory` before the
   handler runs; `/sand_status`, stop/pause/resume, and a `/sand_patterns` *revalidation*
   (conditional GET with `If-None-Match`) still work.
-- **largest block < 6 KB** — new connections are RST-closed at accept, before the request is
+- **largest block < 8 KB** — new connections are RST-closed at accept, before the request is
   read (no route is exempt — parsing itself costs heap the board no longer has). Back off and retry.
+  The same happens for **2 s after any failed allocation** (the board's emergency window, see
+  `$Net/Filter` below), even if the heap has already bounced back.
+- **free heap < 14 KB** — responses slow down instead of failing: each write waits (up to
+  200 ms, 1 s per request) for queued TX buffers to drain, and a `/sand_patterns` stream waits
+  up to 1 s in total before it gives up below 12 KB. Expect a slower response, not an error.
 
 ### Upload
 `POST /upload` (SD) multipart: the multipart **filename carries the full destination path**
@@ -477,11 +473,34 @@ firmware `fopen` won't, so clients targeting them should `createdir` first when 
 into a new subfolder (`createdir` on an existing dir answers 500 — treat as success).
 
 ### Low-memory load shedding (any route)
-When free heap drops below ~10 KB, EVERY route except `/sand_status`, `/sand_stop`,
+When the largest free block drops below ~12 KB, EVERY route except `/sand_status`, `/sand_stop`,
 `/sand_pause`, and `/sand_resume` answers **503** plain-text `busy: low memory` instead of
 running its handler (a stalled handler used to wedge the whole single-threaded server).
 Clients should back off and retry in a few seconds; the status poll keeps working so the
 app can tell the table is still alive.
+
+## Network protection (v0.2.10)
+
+The station's RX path runs through the firmware's own hook (WiFi STA only; the setup
+hotspot is untouched):
+
+- **`$Net/Filter=ON|OFF`** (NVS, default **ON**) rate-limits traffic that measurably costs
+  heap: ICMP echo 10/s, new TCP connections to :80/:23 30/s, UDP other than DHCP/DNS/NTP/mDNS
+  50/s, IPv4 fragments 20/s (bursts allowed). When free heap is under 12 KB, or for 2 s after
+  any allocation failed, only frames that help the heap recover are admitted: ARP,
+  segments of established TCP connections, and DHCP/DNS/NTP replies.
+- **`$Net/FilterStats`** prints `passed/dropped` per class, `emergency_dropped`,
+  `rx_frames` and `alloc_failures`.
+- A **liveness watchdog** always runs, filter on or off. If no frame arrives for 60 s while
+  the station reports connected, it ARPs the gateway. After a further 10 s of silence it
+  reconnects, and if the link is still dead 60 s after that it restarts (never during
+  homing). It logs `WiFi: no frames for N s while connected; reconnecting` and
+  `WiFi: link still dead after a reconnect; restarting`.
+
+**Crash recovery.** One panic no longer drops the table into `Default (Test Drive)`:
+the board reboots into its real config (log: `Restarted after a panic; loading the
+configuration`, `/sand_status` `last_reset:"panic"`). Only a **second panic in a row**, with no
+healthy 10 minutes between them, falls back to Test Drive, which keeps crash-loop protection.
 
 ## Firmware update (OTA)
 
@@ -538,13 +557,9 @@ need no credentials.
   `/sand_settings` (never includes the password), `/sand_bootlog`, `/sand_log`,
   `/sand_coredump` (read), `/sand_time` (read), `/wifi_status`, `/wifi_scan`, and
   plain file downloads (e.g. `GET /config.yaml`).
-- **Telnet** (port 23) is **disabled by default** (`$Telnet/Enable=ON` to turn it
-  on): it is a raw Grbl console with no auth, and on a shared LAN network scanners'
-  option negotiation injects realtime bytes (a soft reset / door). When enabled it
-  refuses clients while a password is set — it has no key mechanism and would bypass
-  the lock — strips telnet IAC negotiation, and caps concurrent clients.
-- **ArduinoOTA** (port 3232) requires the same password (`espota --auth`); it reads
-  the setting at boot, so a password change applies to OTA after the next reboot.
+- **No other network control surface.** The build has no telnet (port 23; the
+  `$Telnet/*` settings are gone) and no ArduinoOTA/espota (port 3232), so the HTTP
+  lock covers the whole LAN side. Firmware updates use `/updatefw` (locked).
 
 Scope: this is a LAN convenience lock (plain HTTP, no TLS — the key is visible to
 anyone sniffing the LAN). It keeps guests and stray scripts from driving the table;
@@ -562,7 +577,7 @@ is stepping and nothing is streaming off the SD card. That is what lets a client
 offer "pause to change settings" instead of demanding a stop:
 
 - accepted while paused: `$Playlist/*` (including the `Autostart*` overrides),
-  `$Sands/*`, `$LED/*`, `$Hostname`, `$Sand/Password`, `$Sand/HomingMode`,
+  `$Sands/*`, `$LED/*`, `$Hostname`, `$Sand/Password`, `$Log/SD`, `$Sand/HomingMode`,
   `$Sand/ThetaOffset` (the last two are consulted at HOME time, and resuming a
   paused job never re-homes, so they cannot disturb the job in flight).
 - still `Idle`/`Alarm` only: everything else — machine configuration, `$THR/Feed`,
@@ -576,4 +591,3 @@ the paused job still holds its file open, and a flash+reboot ends it.
 ### Other constraints
 - **No CORS headers** in the `sandtable` build. Native apps are unaffected by
   CORS; a browser/Electron app on another origin would need CORS added to `WebServer.cpp`.
-- WebSocket v3 is single-client; design the app to hold one connection per table.

@@ -17,9 +17,9 @@
 
 #include "WebServer.h"             // Web_Server::port()
 #include "WifiConfig.h"            // provisioning interface for the captive portal
+#include "NetFilter.h"             // RX filter re-install on reconnect
 #include "CaptiveDns.h"            // stop the responder when the recovery AP comes down
 #include "Mdns.h"                  // re-advertise <hostname>.local after a rename
-#include "TelnetServer.h"          // TelnetServer::port()
 #include "NotificationsService.h"  // notificationsservice
 
 #include <WiFi.h>
@@ -30,6 +30,8 @@
 #include <cstring>
 
 #include <esp_ota_ops.h>
+
+extern "C" void dw_prime_eh_globals(void);  // FluidNC/esp32/eh_pool.c
 
 namespace WebUI {
     enum WiFiStartupMode {
@@ -312,7 +314,6 @@ namespace WebUI {
                 j.id_value_object("Available Size for update", formatBytes(flashsize));
                 j.id_value_object("Available Size for LocalFS", formatBytes(localfs_size()));
                 j.id_value_object("Web port", Web_Server::port());
-                j.id_value_object("Data port", TelnetServer::port());
                 j.id_value_object("Hostname", WiFi.getHostname());
             }
 
@@ -732,10 +733,11 @@ namespace WebUI {
         // (event, info) form: that one is a std::function taking the ~140-byte
         // arduino_event_info_t union BY VALUE, copied onto the arduino_events
         // task's 4 KB stack on every WiFi event.  The pointer form copies nothing.
-        static void WiFiEvent(arduino_event_t* sys_event) {
+        static void WiFiEventBody(arduino_event_t* sys_event) {
             static bool disconnect_seen = false;
             switch (sys_event->event_id) {
                 case SYSTEM_EVENT_STA_GOT_IP:
+                    NetFilter::install();  // the netif glue re-registers its RX hook on (re)connect
                     break;
                 case SYSTEM_EVENT_STA_DISCONNECTED:
                     if (!disconnect_seen) {
@@ -764,6 +766,19 @@ namespace WebUI {
                     log_debug_to(Uart0, "WiFi event: " << (int)sys_event->event_id);
                     break;
             }
+        }
+        // The arduino_events task runs this, and it logs: prime its C++
+        // exception state on the first event (boot, heap full) and never let a
+        // zero-heap bad_alloc out of the callback (std::terminate -> panic).
+        static void WiFiEvent(arduino_event_t* sys_event) {
+            static bool primed = false;
+            if (!primed) {
+                dw_prime_eh_globals();
+                primed = true;
+            }
+            try {
+                WiFiEventBody(sys_event);
+            } catch (...) {}
         }
 
         static int32_t getSignal(int32_t RSSI) {
@@ -1095,6 +1110,7 @@ namespace WebUI {
             _mode         = new EnumSetting("WiFi mode", WEBSET, WA, "ESP116", "WiFi/Mode", WiFiFallback, &wifiModeOptions);
             _wifi_ps_mode = new EnumSetting("WiFi power saving mode", WEBSET, WA, NULL, "WiFi/PsMode", WIFI_PS_NONE, &wifiPsModeOptions);
 
+            NetFilter::init();  // $Net/Filter
             new WebCommand(NULL, WEBCMD, WU, "ESP410", "WiFi/ListAPs", listAPs);
             new WebCommand(NULL, WEBCMD, WG, "ESP800", "Firmware/Info", showFwInfo, anyState);
 
@@ -1449,6 +1465,7 @@ namespace WebUI {
                 }
             }
             pollStaLink();
+            NetFilter::poll();
         }
 
         bool is_radio() override {

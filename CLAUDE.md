@@ -34,9 +34,12 @@ table exists: the **DWG "Desert Compass"**.)
   `$Sand/HomingMode` + `$Sand/ThetaOffset`, preferred over raw `$H` which always
   does sensor homing; `after_homing` re-centers to 0,0). Crash/sensorless homing
   is **not** implemented.
-- **LEDs**: 49 WS2812 on `gpio.18`, color order **RGB**, via RMT (channel 6 with 2
-  memory blocks — refill-ISR slack against LED flicker). (`uart1` was removed to
-  free gpio.18.) `num_leds` in config.yaml is only the **default** of the NVS
+- **LEDs**: 49 WS2812 on `gpio.32`, the S pin of the J18 TTL header (owner,
+  2026-11-28; the strip's 12 V and GND go on the same header), color order
+  **RGB**, via RMT (channel 6 with 2 memory blocks — refill-ISR slack against
+  LED flicker). Tables wired before then use `gpio.18` on EXP2, which still
+  works. (`uart1` was removed to free gpio.18.) `num_leds` in config.yaml is
+  only the **default** of the NVS
   `$LED/Count` (the app sets the count there; it resizes on the next frame), so
   editing the file does nothing on a table whose count was set — same shape as
   `hostname`/`$Hostname`. `color_order` is likewise only the default of the NVS
@@ -88,7 +91,7 @@ works). Config: `config_dlc32max_thetarho.yaml`.
   `NO_PIN`** — the wiki says gpio.10, but IDF reads card-detect active-low and this
   board's line idles high, so a seated card reports `ESP_ERR_NOT_FOUND`.
 - **LED data on `gpio.2`** (the laser TTL output on J4/J5), *not* an endstop header.
-- Build `pio run -e sandtable_s3` (51% of a 3MB OTA slot vs 85% of 1.875MB on ESP32);
+- Build `pio run -e sandtable_s3` (~52% of a 3MB OTA slot vs ~87% of 1.875MB on ESP32);
   partitions `sandtable_8MB.csv`. Upload identically with `-t upload`. CI builds both
   envs — the S3 differences are compile-time, so an ESP32-only build cannot catch a
   break on the other side.
@@ -143,7 +146,7 @@ works). Config: `config_dlc32max_thetarho.yaml`.
 - pio at `/opt/homebrew/bin/pio`.
 - **Native tests** (fast, every change): `pio test -e tests` (~10s, googletest +
   ASan/UBSan).
-- **Firmware build**: `pio run -e sandtable` (flash ~80% full).
+- **Firmware build**: `pio run -e sandtable` (flash ~87% full).
 - **The espressif32 platform is pinned** (`#v6.12.0` in `platformio.ini`, GCC 8.4).
   Upstream HEAD moved to GCC 14, where `int32_t` is `long` and FluidNC's
   `int`/`int32_t` overloads stop compiling; an unpinned URL only bites on a fresh
@@ -151,6 +154,13 @@ works). Config: `config_dlc32max_thetarho.yaml`.
 - **Flash over USB**: `pio run -e sandtable -t upload --upload-port /dev/cu.usbserial-8320`
   (~2 min; board then needs ~25-30 s to rejoin WiFi). The port is often grabbed by a
   Chrome **Web Serial** tab — if "port busy", ask the user to close it.
+  The reverse trap gives **no** error: a second opener succeeds and the two
+  split the byte stream (holes in both logs; the installer's XModem config read
+  fails with retransmits). Known silent co-openers: a leftover
+  `serial_logger*.py` soak capture, and the **AgentDeck bridge** daemon
+  (launchd `dev.agentdeck.daemon`), which opens every `cu.usbserial-*` as its
+  display and streams JSON lines the table runs as G-code (`error:9`). Check
+  `lsof /dev/cu.usbserial-*` before any USB session.
 - **Edit config.yaml without USB**: it lives on littlefs; upload over HTTP with
   `POST /files` (multipart: `path=/`, `<name>S`=size, `<name>`=bytes). Always pull the
   live config first (`GET /config.yaml`), back it up, make a minimal diff.
@@ -159,10 +169,20 @@ works). Config: `config_dlc32max_thetarho.yaml`.
   machine state in the module. HIL tests: `python3 -m pytest hil -v`.
 - **Release gate** (before every release, ~10 min): `python3 soak/soak.py
   --profile torture` — concurrent pollers + pattern cycling at 200% feed +
-  scans + LED writes + abort storms against a live table; exit 0 = ship.
+  scans + LED writes + abort storms against a live table; exit 0 = ship. Pass
+  `--base` (the default IP is DWPro, a production table). It ends with the
+  table stopped, feed reset and LEDs off (`effect=off`).
   Watch the `heap_largest` floor across releases (WARN <20k, alert <12k) —
   decay there is the OOM-panic early warning. The `household` profile is an
   optional long soak for structural changes only.
+- **Field-load soak** (panic hunting): `python3 soak/realistic_soak.py --base
+  http://<ip> --playlist <name> --worst` models Touch (2 Hz) + Home Assistant
+  (5 s) + phone-app sessions over HTTP. Run `python3 soak/lan_burst.py --base
+  http://<ip> --app-burst` next to it to add MiniDune-style UDP floods (1000 pps ×
+  5 s every 300 s) with an app launch burst stacked inside each; `--kind
+  icmp|icmp-big|tcp80|bcast|mdns|ssdp|...` picks other LAN traffic. Build the playlist
+  from `/sand_patterns`: an app-made playlist can hold stale paths, and five
+  unplayable entries in a row cancel the run, leaving the table idle.
 - **Overnight real-motion soak** (playlist/motion changes, complements the torture
   gate): upload a small all-verified playlist (probe each entry readable with a
   ranged `GET /sd/patterns/<f>` → 206), set `$Playlist/Mode=loop`, a short
@@ -180,8 +200,12 @@ works). Config: `config_dlc32max_thetarho.yaml`.
   `$Sand/*`, `$Playlist/*`, `$LED/*`, `$THR/Feed`, etc., plus a few `/sand_*` HTTP
   action routes (`/sand_home|stop|pause|resume|feed|led`). `GET /` serves the WiFi
   setup portal (every mode); the plain API map lives at `GET /help`.
-- **WebUI WebSockets are disabled** (`_socket_server = NULL`) — they raced motion and
-  panicked the board. Drive everything over stateless HTTP (`/command` + `/sand_*`),
+- **HTTP is the only network surface.** `[sandtable_common]` in `platformio.ini`
+  leaves out the WebUI WebSockets (`WSChannel` + the arduinoWebSockets lib; they raced
+  motion and panicked the board), telnet, ArduinoOTA/espota (firmware updates are
+  `/updatefw` only), `$GD`/`gpio_dump`, and every Trinamic driver + TMCStepper (motors
+  are `stepstick`; a `tmc_2209:` motor key falls back to `null_motor`, so that axis
+  silently never moves). Drive everything over stateless HTTP (`/command` + `/sand_*`),
   poll `/sand_status` ~1 Hz. Because of that, **every `/command` arg form
   (`plain=`, `commandText=`, `cmd=`) runs synchronously**: upstream routed the
   non-`[ESPxxx]` ones into the socket, where they could only answer 500 "WebSocket
@@ -201,7 +225,7 @@ works). Config: `config_dlc32max_thetarho.yaml`.
   *completed* (`!Stepper::isStepping()`): state reads Hold the moment the hold
   is requested, while the decel ramp still steps, and an NVS write under a
   live step ISR was the cache-panic repro (see the flash-vs-ISR gotcha). `$Playlist/*`, `$Sands/*`,
-  `$LED/*`, `$Hostname`, `$Sand/Password` and `$Sand/HomingMode`/`ThetaOffset`
+  `$LED/*`, `$Hostname`, `$Sand/Password`, `$Log/SD` and `$Sand/HomingMode`/`ThetaOffset`
   (read at home time only) are marked; machine configuration and `$THR/Feed`
   deliberately are not. This is
   what lets the app unlock its Settings screen on a pause instead of a stop —
@@ -280,6 +304,18 @@ works). Config: `config_dlc32max_thetarho.yaml`.
   is really rendering) plus `led.override` (`idle`/`run`/`quiet`). The app judges its
   power button on `active`, not `effect`. When touching this, remember the hooks must
   be read fresh every frame or `=none` stops taking effect immediately.
+- **The session log survives warm resets.** `RingLog`'s 8 KB ring sits in `.noinit`
+  DRAM (`__NOINIT_ATTR`, magic-checked, cleared on power-on), so after a panic,
+  watchdog or brownout `/sand_log` still shows the lines before it, each sent as
+  `prev [+N] …` (`RingLogBuf::read(markPrev)`). **Keep that prefix:** the app
+  (`tableLogSync.ts mergeLogTail`) and the Pi host (`merge_board_log`) merge by
+  `[+uptime]`, and raw earlier-session lines make the app mis-date the new boot and the
+  Pi miss the reboot and drop its lines (replayed against both). Lines carry
+  `[+uptime] @epoch` once the clock is set; the epoch must stay AFTER `[+N]` (the app
+  computes boot time + N, so an epoch in that slot would date lines decades out). The boot copies
+  them to `<localfs>/crash-0.log` (3 kept) right after the localfs mount, before any
+  motion. `$Log/SD=ON` (default OFF) appends the ring to `/sd/logs/dw.log` at Idle only.
+  For a field crash ask for `/crash-0.log` + `/sand_log` + `/sand_coredump`.
 - **Progress %** = executed motion, not file-read position (the reader leads motion by
   the queued planner blocks); reported `-1` during a pre-execution clear.
 - **A playlist tolerates unplayable entries; a single `$Sand/Run` does not.** In a
@@ -419,7 +455,7 @@ works). Config: `config_dlc32max_thetarho.yaml`.
   manifest IS the catalog — use `/sand_patterns` (serves it verbatim; ignores `?path`).
 - **Never send raw realtime/control bytes in the `/command` query** (`%9F`, `%18`,
   etc.) — a high byte breaks URL parsing and wedges the web server. Use the dedicated
-  routes or the WebSocket.
+  routes.
 - **Always `$H` before motion tests** — unhomed position/rho readings are garbage.
 - **FluidNC YAML**: comments only as full lines at **column 0**; keep lines short
   (long early-line values broke XModem parsing).
@@ -458,7 +494,7 @@ works). Config: `config_dlc32max_thetarho.yaml`.
   74088 after 4 min). **Raising the mDNS task priority does nothing** (measured: zero
   change) — the scheduler runs on the *esp_timer* task, and one-per-tick is structural,
   not starvation. Only queries we actually answer cost anything (`_http._tcp`,
-  `_telnet._tcp`, `_services._dns-sd._udp`, `<host>.local`); queries for other names are
+  `_services._dns-sd._udp`, `<host>.local`); queries for other names are
   free. `Mdns::poll()` therefore sheds the responder under a 24 KB free-heap floor and
   restores it after a backoff — it must shed *above* the web server's floors (15 KB warn
   / 10 KB 503 / 6 KB RST) so discovery gives way before the app's lifeline does.
@@ -472,6 +508,74 @@ works). Config: `config_dlc32max_thetarho.yaml`.
   means **"the heap was already empty"**, not "mDNS is broken" — whatever allocated first
   is just the messenger. The next boot then shows `Skipping configuration file due to
   panic` → Test Drive → `SDCard not configured`.
+  **Zero heap must be survivable, and HIL proves it** (2026-11-28, DWMP). Forced
+  exhaustion found three abort routes behind that one, all fixed:
+  - **The `Low memory:` warning itself:** `LogStream` builds a `std::string`. The
+    warning now waits until a 4 KB block is free and reports the dip after the fact,
+    with the in-flight request captured at the trough (`Protocol.cpp`).
+  - **Any C++ throw:** the IDF build's exception emergency pool is 0 bytes, so
+    `bad_alloc` could not allocate itself (`__cxa_allocate_exception` → terminate).
+    `-Wl,--defsym` points `__cxx_eh_arena_size_get` at `FluidNC/esp32/eh_pool.c`, a
+    1 KB pool. A task's first throw also mallocs its `__cxa_eh_globals`, so **every
+    task that runs firmware C++ calls `dw_prime_eh_globals()` at start** (loopTask in
+    `setup()`, poller, output_loop). Add it to any new task.
+  - **The lazy stdio lock above:** `setup()` writes one newline to stdout at boot.
+  - **The catch sites:** a pool only helps where something catches. `loop()` catches
+    `std::bad_alloc` and re-runs the protocol loop once, like `AssertionFailed`.
+    `output_loop` drops the one log line. The WiFi event callback, which runs on
+    the `arduino_events` task, primes and catches everything. The poller already
+    catches.
+  On DWMP the hooks build survived 0, 500 and 2000 ms at ~150 bytes free, both at
+  Idle and mid-pattern under the `--worst` clients. Motion carried on. Not covered:
+  the web server's own allocations at zero, because the probe runs inside a handler.
+
+  **What still dies at zero heap, and the nets under it.**
+  - lwIP is prebuilt and asserts when a timer re-arm cannot allocate (`sys_timeout_abs …
+    MEMP_SYS_TIMEOUT is empty`, coredump task `tiT`). Any heap held at zero for about a
+    second kills it, and nothing in our code can catch that.
+  - **One panic no longer means Test Drive.** `FluidNC/esp32/restart.cpp` counts panic boots
+    in RTC memory, and only the *second in a row* skips config.yaml. A healthy 10 minutes
+    clears the count. A single panic reboots, homes and plays on, logging
+    `Restarted after a panic; loading the configuration`. Verified on DWMP.
+  - **Silent WiFi death.** The driver logs `wifi:fail to alloc timer` at zero heap. Once the
+    link died silently, with no disconnect event and `WiFi.status()` still connected, and the
+    table stayed off the LAN until a power cycle. `NetFilter::poll()` counts every station frame
+    in the RX hook. After 60 s with none it ARPs the gateway. If that brings nothing it
+    reconnects, and if the link is still dead 60 s later it restarts.
+
+  - **The heap reserve** (`FluidNC/esp32/heap_reserve.c`). A 4 KB block is held back. IDF's
+    failed-alloc hook frees it and opens a 2 s emergency window: the RX hook admits only
+    recovery frames, mDNS sheds, and new HTTP connections are reset. `-Wl,--wrap=malloc/calloc`
+    retries a failed allocation once, so lwIP's `mem_malloc` (verified: it calls
+    `__wrap_malloc`) gets the freed block. The protocol loop re-arms the reserve above 32 KB
+    free and logs `Heap reserve was spent`. An adversarial hold (`$Test/Exhaust=1000,bg`
+    re-grabs every freed byte) still kills lwIP. That is by design, and the realistic bar is
+    the soak.
+
+  Coredumps are real since this change. The upstream stub `FluidNC/esp32/coredump.c`
+  that no-op'd them was deleted, so `/sand_coredump` returns the crashing task and
+  backtrace. Decode it with `xtensa-esp32-elf-addr2line -pfiaC -e firmware.elf`, using
+  **that build's ELF** (keep it). Probe the plumbing with a test build,
+  `PLATFORMIO_BUILD_FLAGS="-DDW_TEST_HOOKS" pio run -e sandtable`. It adds
+  `$Test/Panic` (abort → expect `present:true`) and `$Test/Exhaust[=hold_ms]` (malloc
+  to zero, `ESP_LOGE`, throw and catch a `bad_alloc`, free; logs `Test/Exhaust
+  survived … bad_alloc caught`). Never ship a hooks build.
+  **The real coredump costs ~5.6 KB of static DRAM** (measured v0.2.9 → v0.2.11: ~2 KB
+  of IDF coredump buffers, ~3.5 KB of its log strings, which the prebuilt lib keeps in
+  DRAM because they print with the cache off). With the 4 KB reserve, 1 KB eh pool and
+  the ~1.5 KB chunk buffer, that is why idle heap fell ~12.5 KB at v0.2.10: all
+  deliberate, none of it a leak.
+- **The station RX hook is ours** (`WebUI/NetFilter.cpp`). It replaces the IDF glue's
+  `esp_wifi_internal_reg_rxcb` callback on every connect (the glue re-registers its own on
+  connect) and forwards to `esp_netif_receive` exactly as the glue does.
+  - **`$Net/Filter=ON`** (runtime-only, OFF at boot) rate-limits the classes that measurably
+    cost heap, using the std-only, unit-tested policy in `NetFilterPolicy.h`: ICMP echo
+    10/s, new SYNs to :80/:23 30/s, non-DHCP/DNS/NTP/mDNS UDP 50/s, IPv4 fragments 20/s.
+    `$Net/Filter` with no value prints passed/dropped counts.
+  - **Measured on DWMP:** 1400 B pings at 500/s cost −10 KB with the filter off and ≈0 with it
+    on. HTTP, ping and mDNS are unaffected.
+  - **A static `UserCommand` in a WebUI file is lost**, because it is constructed before
+    `Command::List`. Register WebUI commands at runtime (`new …`), as `make_wifi_settings` does.
 - **WiFi dynamic RX buffers are capped at 8 — don't raise them.** Each queued frame costs
   ~2 KB of heap, and the WiFi lib's default of 32 let any LAN device bursting
   1000–2000 packets/s at the table pin ~65 KB: a field Mini Pro logged `http idle,
@@ -479,7 +583,7 @@ works). Config: `config_dlc32max_thetarho.yaml`.
   unicast UDP). `WiFi.setBuffers(4, 8, …)` in `WiFiConfig::init()` (must run before the
   first `WiFi.mode()`) cuts that to ~24 KB with no measurable upload slowdown, and
   concurrent uploads + polling stay error-free. A low-memory dip with `http idle` and no
-  mDNS/telnet in play means inbound packets, not a firmware leak.
+  mDNS in play means inbound packets, not a firmware leak.
 - **The SD stays mounted after its first mount — don't go back to unmount-per-job.**
   A mount (`sd_mount(5)`) allocates ~27 KB in ONE block (5 FILs × 4 KB sector buffers
   + the FATFS window), and upstream's `FluidPath` unmounted whenever the last path
@@ -496,7 +600,9 @@ works). Config: `config_dlc32max_thetarho.yaml`.
 `FluidNC/src/`: `SandApi.{h,cpp}` (`$Sand/*`, `/sand_*` JSON), `SandStatus.{h,cpp}`
 (status JSON + progress math), `Playlist.{h,cpp}` + `PlaylistParse.{h,cpp}` (playlist
 state machine + clear policy, single-run `$Sand/Run … clear=`), `Leds.{h,cpp}` + `LedHook.h` (state-hook precedence, std-only),
-`Kinematics/ThetaRho.cpp`, `InputFile.cpp` (progress), `Protocol.cpp` (homing event,
+`RingLog.{h,cpp}` + `RingLogBuf.h` (`/sand_log` ring in no-init RAM, crash-N.log,
+`$Log/SD`; the ring math is std-only), `Kinematics/ThetaRho.cpp`, `InputFile.cpp`
+(progress), `Protocol.cpp` (homing event,
 job stack), `WebUI/WebServer.cpp` (routes), `WebUI/WifiConfig.{h,cpp}` +
 `WebUI/WifiPortalPage.h` (WiFi setup portal: fallback AP = captive setup page,
 `$WiFi/Mode=AP` = standalone hotspot answering OS probes as "online"; `/wifi_*`
@@ -521,8 +627,9 @@ ABORTED clients only (never after a served response — linger-0 close discards
 unflushed response bytes), liveness accessors for the accept-queue self-heal
 watchdog in `Web_Server::poll()` — an aborted-client storm (status poller racing an
 async WiFi scan) used to wedge the single-threaded server for minutes — and layered
-low-heap shedding: 503 "busy: low memory" under a 10 KB floor (`/sand_status` and
-stop/pause/resume exempt), RST-at-accept under a 6 KB hard floor, and `/sd/` file
+low-heap shedding: 503 "busy: low memory" under a 12 KB floor (`/sand_status` and
+stop/pause/resume exempt), RST-at-accept under an 8 KB hard floor (and for 2 s after any
+failed allocation), write backpressure under 14 KB free, and `/sd/` file
 streams abort themselves under 12 KB. Root cause of the deep dips: **every client
 queued behind the single-threaded server pins ~2 KB of lwIP buffers**, and a
 monolithic multi-MB `/sd/` transfer (preview shards) keeps the server deaf for
