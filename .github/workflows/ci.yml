@@ -61,21 +61,26 @@ jobs:
         run: pio run -e sandtable
       - name: Build sandtable firmware (ESP32-S3 / MKS DLC32 MAX)
         run: pio run -e sandtable_s3
+      - name: Collect firmware images
+        # .pio is a hidden folder, which upload-artifact skips by default, so copy
+        # the images to a normal folder first. cp fails loudly if one is missing,
+        # and the listing shows what the builds actually produced.
+        run: |
+          ls -la .pio/build/ || true
+          ls -la .pio/build/sandtable/ || true
+          ls -la .pio/build/sandtable_s3/ || true
+          mkdir -p dist/esp32-dlc32-v2.1 dist/esp32s3-dlc32-max
+          cp -v .pio/build/sandtable/firmware.bin .pio/build/sandtable/partitions.bin .pio/build/sandtable/bootloader.bin dist/esp32-dlc32-v2.1/
+          cp -v .pio/build/sandtable_s3/firmware.bin .pio/build/sandtable_s3/partitions.bin .pio/build/sandtable_s3/bootloader.bin dist/esp32s3-dlc32-max/
       - name: Upload ESP32 firmware (MKS DLC32 V2.1)
         uses: actions/upload-artifact@v4
         with:
           name: firmware-esp32-dlc32-v2.1
           if-no-files-found: error
-          path: |
-            .pio/build/sandtable/firmware.bin
-            .pio/build/sandtable/partitions.bin
-            .pio/build/sandtable/bootloader.bin
+          path: dist/esp32-dlc32-v2.1/
       - name: Upload ESP32-S3 firmware (MKS DLC32 MAX)
         uses: actions/upload-artifact@v4
         with:
           name: firmware-esp32s3-dlc32-max
           if-no-files-found: error
-          path: |
-            .pio/build/sandtable_s3/firmware.bin
-            .pio/build/sandtable_s3/partitions.bin
-            .pio/build/sandtable_s3/bootloader.bin
+          path: dist/esp32s3-dlc32-max/
